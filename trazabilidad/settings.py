@@ -21,7 +21,7 @@ SECRET_KEY = os.getenv('SECRET_KEY', 'django-insecure-h7x5$y745ymnvb2gjo)6v28lhl
 # Configúralo en las variables de entorno de PA, o cámbialo a mano aquí antes de subir.
 DEBUG = os.getenv('DEBUG', 'True') == 'True'
 
-ALLOWED_HOSTS = ['*'] # Permite todo por ahora para facilitar el despliegue
+ALLOWED_HOSTS = ['gestionpartos.pythonanywhere.com', 'localhost', '127.0.0.1']
 
 CSRF_TRUSTED_ORIGINS = [
     'https://*.pythonanywhere.com', # Confía en tu futuro dominio
@@ -36,7 +36,7 @@ INSTALLED_APPS = [
     'django.contrib.messages',
     'django.contrib.staticfiles',
     'simple_history',
-    # 'django.contrib.sites', # A veces da problemas si no se configura, lo comento por seguridad
+    'django.contrib.sites', # A veces da problemas si no se configura, lo comento por seguridad
     'usuarios',
     'pacientes',
     'partos',
@@ -46,6 +46,8 @@ INSTALLED_APPS = [
     'app',
     'respaldos'
 ]
+
+SITE_ID = 1
 
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
