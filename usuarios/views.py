@@ -1,6 +1,8 @@
 # usuarios/views.py
+
+import random
 from django.shortcuts import render, redirect, get_object_or_404
-from django.contrib.auth import login, logout
+from django.contrib.auth import login, logout, get_user_model
 from django.contrib.auth.decorators import login_required
 from django.contrib.auth.tokens import default_token_generator
 from django.contrib.auth.hashers import make_password
@@ -10,16 +12,19 @@ from django.core.mail import send_mail
 from django.contrib.sites.shortcuts import get_current_site
 from django.conf import settings
 from django.contrib import messages
-from django.http import JsonResponse
+from django.http import JsonResponse, HttpRequest
 from django.template.loader import render_to_string
 from django.db.models import Q
-from .forms import RegistroUsuarioForm,EditarUsuarioForm, ResetPasswordRUTForm
-from .models import Usuario, AuditoriaLogin
+
+# Importaciones locales
+from .forms import RegistroUsuarioForm, EditarUsuarioForm, ResetPasswordRUTForm
+from .models import Usuario, AuditoriaLogin, CodigoLogin
 from .decorators import encargado_ti_requerido
-from django.http import HttpRequest
+
+# --- UTILIDADES ---
 
 def get_client_ip(request: HttpRequest):
-    """Obtiene la IP del cliente"""
+    """Obtiene la IP del cliente (compatible con proxies)"""
     x_forwarded_for = request.META.get('HTTP_X_FORWARDED_FOR')
     if x_forwarded_for:
         ip = x_forwarded_for.split(',')[0]
@@ -30,13 +35,8 @@ def get_client_ip(request: HttpRequest):
 def registrar_login(request, usuario, exitoso=True, razon_fallo=''):
     """Registra el intento de login en la auditoría"""
     try:
-        # Asegurar que la sesión tenga session_key (si ya existe)
-        session_key = None
-        try:
-            session_key = request.session.session_key
-        except Exception:
-            session_key = None
-
+        session_key = request.session.session_key if request.session.session_key else None
+        
         AuditoriaLogin.objects.create(
             usuario=usuario,
             tipo_evento='login' if exitoso else 'login_fallido',
@@ -48,18 +48,14 @@ def registrar_login(request, usuario, exitoso=True, razon_fallo=''):
             razon_fallo=razon_fallo
         )
     except Exception as e:
-        print(f"Error registrando login: {e}")
+        print(f"Error registrando auditoría login: {e}")
 
 def registrar_logout(request):
     """Registra el logout en la auditoría"""
     try:
         if request.user.is_authenticated:
-            session_key = None
-            try:
-                session_key = request.session.session_key
-            except Exception:
-                session_key = None
-
+            session_key = request.session.session_key if request.session.session_key else None
+            
             AuditoriaLogin.objects.create(
                 usuario=request.user,
                 tipo_evento='logout',
@@ -69,12 +65,26 @@ def registrar_logout(request):
                 exitoso=True
             )
     except Exception as e:
-        print(f"Error registrando logout: {e}")
+        print(f"Error registrando auditoría logout: {e}")
+
+def _filtrar_usuarios_queryset(queryset, query):
+    """Helper para filtrar usuarios por búsqueda (evita repetir código)"""
+    if query:
+        return queryset.filter(
+            Q(rut__icontains=query) |
+            Q(first_name__icontains=query) |
+            Q(last_name__icontains=query) |
+            Q(email__icontains=query) |
+            Q(rol__icontains=query)
+        )
+    return queryset
+
+# --- VISTAS DE AUTENTICACIÓN ---
 
 def registro_view(request):
     """Vista de auto-registro de usuarios"""
     if request.user.is_authenticated:
-        return redirect('app:home')  
+        return redirect('app:home')
     
     if request.method == 'POST':
         form = RegistroUsuarioForm(request.POST)
@@ -90,17 +100,6 @@ def registro_view(request):
         form = RegistroUsuarioForm()
     
     return render(request, 'usuarios/registro.html', {'form': form})
-
-from django.contrib.auth import login
-from django.contrib import messages
-from django.shortcuts import render, redirect
-from .models import Usuario
-from django.contrib.auth import get_user_model
-from .models import CodigoLogin
-import random
-
-Usuario = get_user_model()
-
 
 def login_view(request):
     # 1. Si ya está logueado, redirigir al home
@@ -123,19 +122,15 @@ def login_view(request):
             messages.error(request, 'RUT o contraseña incorrectos.')
             return render(request, 'usuarios/login.html')
 
-        # --- IMPORTANTE: Todo esto debe estar indentado dentro del IF POST ---
-        
         if not user.is_active:
             messages.error(request, 'Cuenta desactivada.')
             return render(request, 'usuarios/login.html')
 
         # === INICIO LÓGICA QR (BYPASS 2FA) ===
-        # Detectamos a dónde quiere ir el usuario
         next_url = request.POST.get('next') or request.GET.get('next') or ''
         
         # Rutas que no pedirán código de correo
         rutas_exentas_2fa = ['/ficha-qr/', '/ficha-digital/', '/recien-nacidos/ficha-qr/', '/pacientes/ficha-digital/']
-        
         es_acceso_qr = any(ruta in next_url for ruta in rutas_exentas_2fa)
 
         if es_acceso_qr:
@@ -143,7 +138,6 @@ def login_view(request):
             login(request, user)
             registrar_login(request, user, exitoso=True)
             messages.success(request, f'Bienvenido(a) {user.first_name}')
-            # Redirigir directamente a la ficha
             return redirect(next_url)
         # === FIN LÓGICA QR ===
 
@@ -153,14 +147,14 @@ def login_view(request):
 
         messages.info(request, 'Te enviamos un código a tu correo.')
         
-        # Redirigir a verificar código, pasando el 'next' si existe
+        # Redirigir a verificar código
         response = redirect('usuarios:verificar_codigo')
         if next_url:
             response['Location'] += f'?next={next_url}'
             
         return response
 
-    # 3. Si es GET (cargar página), solo mostrar el formulario
+    # 3. Si es GET, mostrar formulario
     return render(request, 'usuarios/login.html')
 
 def enviar_codigo_login(usuario):
@@ -190,48 +184,60 @@ def verificar_codigo(request):
     if not user_id:
         return redirect('usuarios:login')
 
-    user = Usuario.objects.get(id=user_id)
-    
-    # --- CAMBIO 1: Capturar el next de la URL o del formulario ---
+    user = get_object_or_404(Usuario, id=user_id)
     next_url = request.GET.get('next') or request.POST.get('next')
 
     if request.method == 'POST':
         codigo_ingresado = request.POST.get('codigo')
 
         try:
+            # Usamos latest() para obtener el último código generado
             codigo = CodigoLogin.objects.filter(
                 usuario=user,
                 codigo=codigo_ingresado,
                 usado=False
             ).latest('creado')
+            
+            if not codigo.es_valido():
+                messages.error(request, 'El código ha expirado.')
+                return redirect('usuarios:verificar_codigo')
+            
+            # Código válido
+            codigo.usado = True
+            codigo.save()
+
+            login(request, user)
+            registrar_login(request, user, exitoso=True)
+
+            # Limpiar sesión temporal de 2FA
+            if '2fa_user_id' in request.session:
+                del request.session['2fa_user_id']
+
+            messages.success(request, f'Bienvenido {user.get_full_name()}')
+            
+            if next_url:
+                return redirect(next_url)
+            return redirect('app:home')
+
         except CodigoLogin.DoesNotExist:
-            # ... (tus mensajes de error) ...
-            # Importante: Pasar next de vuelta en el redirect de error si quieres persistencia total
-            return redirect('usuarios:verificar_codigo') 
-        
-        if not codigo.es_valido():
-            # ... (tus mensajes de error) ...
+            messages.error(request, 'Código incorrecto.')
             return redirect('usuarios:verificar_codigo')
 
-        # Código válido
-        codigo.usado = True
-        codigo.save()
-
-        login(request, user)
-        registrar_login(request, user, exitoso=True)
-
-        del request.session['2fa_user_id']
-
-        messages.success(request, f'Bienvenido {user.get_full_name()}')
-        
-        # --- CAMBIO 2: Redirigir a la ficha QR si existe next ---
-        if next_url:
-            return redirect(next_url)
-        return redirect('app:home')
-
-    # --- CAMBIO 3: Pasar la variable 'next' al template HTML ---
     return render(request, 'usuarios/verificar_codigo.html', {'next': next_url})
- 
+
+@login_required
+def logout_view(request):
+    registrar_logout(request)
+    logout(request)
+    messages.info(request, 'Has cerrado sesión exitosamente')
+    return redirect('usuarios:login')
+
+@login_required
+def perfil_view(request):
+    return render(request, 'usuarios/perfil.html', {'usuario': request.user})
+
+# --- RECUPERACIÓN DE CONTRASEÑA ---
+
 def solicitar_reset_pw(request):
     if request.method == 'POST':
         form = ResetPasswordRUTForm(request.POST)
@@ -243,11 +249,9 @@ def solicitar_reset_pw(request):
             except Usuario.DoesNotExist:
                 user = None
 
-            # No revelar información (seguridad)
             if user and user.email and user.is_active:
                 uid = urlsafe_base64_encode(force_bytes(user.pk))
                 token = default_token_generator.make_token(user)
-
                 reset_link = f"http://{request.get_host()}/usuarios/reset/{uid}/{token}/"
 
                 mensaje = (
@@ -263,28 +267,26 @@ def solicitar_reset_pw(request):
                     mensaje,
                     settings.EMAIL_FROM,
                     [user.email],
+                    fail_silently=False # SQLite/Console mail backend no fallará
                 )
 
-            # Mensaje neutro SIEMPRE, aunque esté inactivo, no tenga correo o no exista
             messages.info(
                 request,
                 "Si el RUT está registrado y activo, recibirás un correo con instrucciones."
             )
             return redirect('usuarios:login')
-
     else:
         form = ResetPasswordRUTForm()
 
     return render(request, 'usuarios/reset_password_rut.html', {'form': form})
-  
+
 def reset_password_confirm(request, uidb64, token):
     try:
         uid = urlsafe_base64_decode(uidb64).decode()
         user = Usuario.objects.get(pk=uid)
-    except:
+    except (TypeError, ValueError, OverflowError, Usuario.DoesNotExist):
         user = None
 
-    # Verifica token válido y 1 solo uso
     if user is None or not default_token_generator.check_token(user, token):
         messages.error(request, "El enlace no es válido o ha expirado.")
         return redirect('usuarios:login')
@@ -305,52 +307,25 @@ def reset_password_confirm(request, uidb64, token):
             messages.error(request, "La contraseña debe tener mínimo 6 caracteres.")
             return redirect(request.path)
 
-        # Guardar contraseña nueva
         user.password = make_password(nueva)
         user.save()
-
         messages.success(request, "Contraseña restablecida correctamente.")
         return redirect("usuarios:login")
 
     return render(request, "usuarios/reset_password_confirm.html", {"user": user})
 
-@login_required
-def logout_view(request):
-    """Vista de cierre de sesión"""
-    registrar_logout(request)
-    logout(request)
-    messages.info(request, 'Has cerrado sesión exitosamente')
-    return redirect('usuarios:login')
-
-@login_required
-def perfil_view(request):
-    """Vista del perfil del usuario"""
-    context = {
-        'usuario': request.user
-    }
-    return render(request, 'usuarios/perfil.html', context)
-
-# ==========================================
-# GESTIÓN DE USUARIOS (ENCARGADO TI)
-# ==========================================
+# --- GESTIÓN DE USUARIOS (ENCARGADO TI) ---
 
 @login_required
 @encargado_ti_requerido
 def gestion_usuarios(request):
     q = request.GET.get('q', '').strip()
-
-    usuarios = Usuario.objects.filter(
-        is_superuser=False
-    ).order_by('-date_joined')
-
-    if q:
-        usuarios = usuarios.filter(
-            Q(rut__icontains=q) |
-            Q(first_name__icontains=q) |
-            Q(last_name__icontains=q) |
-            Q(email__icontains=q) |
-            Q(rol__icontains=q)
-        )
+    
+    # Base QuerySet: Usuarios no superadmin
+    usuarios = Usuario.objects.filter(is_superuser=False).order_by('-date_joined')
+    
+    # Aplicar filtro usando la función helper
+    usuarios = _filtrar_usuarios_queryset(usuarios, q)
 
     return render(request, 'usuarios/lista_usuarios.html', {
         'usuarios': usuarios,
@@ -360,24 +335,16 @@ def gestion_usuarios(request):
 @login_required
 @encargado_ti_requerido
 def obtener_usuarios(request):
+    """Vista AJAX para buscar usuarios sin recargar"""
     q = request.GET.get('q', '').strip()
 
     usuarios = Usuario.objects.filter(is_superuser=False)
-
-    if q:
-        usuarios = usuarios.filter(
-            Q(rut__icontains=q) |
-            Q(first_name__icontains=q) |
-            Q(last_name__icontains=q) |
-            Q(email__icontains=q) |
-            Q(rol__icontains=q)
-        )
+    usuarios = _filtrar_usuarios_queryset(usuarios, q)
 
     tabla_html = render_to_string(
         'usuarios/partials/obtener_usuarios.html',
         {'usuarios': usuarios}
     )
-
     return JsonResponse({'tabla': tabla_html})
 
 @login_required
@@ -388,12 +355,9 @@ def crear_usuario_interno(request):
         if form.is_valid():
             user = form.save()
 
-            # ================================
             # Generar token de activación
-            # ================================
             uid = urlsafe_base64_encode(force_bytes(user.pk))
             token = default_token_generator.make_token(user)
-
             domain = get_current_site(request).domain
             activation_link = f"http://{domain}/usuarios/activar/{uid}/{token}/"
 
@@ -431,11 +395,11 @@ def activar_usuario(request, uidb64, token):
     try:
         uid = urlsafe_base64_decode(uidb64).decode()
         user = Usuario.objects.get(pk=uid)
-    except:
+    except (TypeError, ValueError, OverflowError, Usuario.DoesNotExist):
         user = None
 
     if user and default_token_generator.check_token(user, token):
-        # 🔥 No activamos aquí, solo mostramos el form para crear clave
+        # Mostramos el form para crear clave
         return render(request, "usuarios/crear_password.html", {
             "uidb64": uidb64,
             "token": token
@@ -457,12 +421,10 @@ def crear_password_activacion(request):
         except Exception:
             user = None
 
-        # Token inválido
         if not user or not default_token_generator.check_token(user, token):
             messages.error(request, "El enlace ya expiró o no es válido.")
             return redirect('usuarios:login')
 
-        # Contraseñas distintas
         if password1 != password2:
             messages.error(request, "Las contraseñas no coinciden.")
             return render(request, "usuarios/crear_password.html", {
@@ -470,7 +432,6 @@ def crear_password_activacion(request):
                 "token": token
             })
 
-        # Contraseña muy corta
         if len(password1) < 8:
             messages.error(request, "La contraseña debe tener mínimo 8 caracteres.")
             return render(request, "usuarios/crear_password.html", {
@@ -478,19 +439,14 @@ def crear_password_activacion(request):
                 "token": token
             })
 
-        # ✅ Activar usuario y guardar contraseña
         user.set_password(password1)
         user.is_active = True
         user.save()
 
-        messages.success(
-            request,
-            "Contraseña creada exitosamente. Ahora puedes iniciar sesión."
-        )
+        messages.success(request, "Contraseña creada exitosamente. Ahora puedes iniciar sesión.")
         return redirect('usuarios:login')
 
     return redirect('usuarios:login')
-
 
 @login_required
 @encargado_ti_requerido
